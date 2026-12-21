@@ -1,82 +1,150 @@
-# bondsec — SEC EDGAR bond scraper (hackathon stage 1)
+# Gemma 4 on Cerebras: Bond Research Demo
 
-Scrape new corporate-bond filings from SEC EDGAR for a date window, extract
-per-tranche terms, link each bond to its indenture, and emit a **store-agnostic
-normalized record** per bond (the single source of truth for the downstream
-RAG / graph-DB / Lean / embedding stages).
+Our project for the **Cerebras x Google Gemma 4 Hackathon**. We built it to test how Cerebras inference performs on our bond data at **AIQ Markets**, where we build AI-powered market intelligence tools for corporate bond trading desks.
+
+Bond research means reading a lot of long, nearly identical filings and getting every number right. This project tests whether a fast open model can do that work: Gemma 4 31B on Cerebras reads bond filings, compares similar bonds, and answers questions, and [Lean 4](https://lean-lang.org/) checks the numbers.
+
+## What's in the demo
+
+There are two apps. Both run locally, and you can open both without API keys.
+
+| App | What it does |
+|---|---|
+| **Speed comparison** (Next.js, port 3000) | Pick two bonds and watch Cerebras and a GPU provider write the same analysis side by side, with live time to first token and tokens per second. Lean then checks the yield, spread, coupon, maturity, and duration comparisons. |
+| **Bond graph explorer** (Python, port 8765) | Browse 2,503 bond filings as a graph. Search in plain English, send parallel agents to research a group of bonds, or race Cerebras against a GPU on real filings. |
+
+## Results
+
+We ran one week of SEC bond filings (June 23–29, 2026) through Gemma 4 31B on Cerebras:
+
+| Metric | Result |
+|---|---|
+| Filings found | 2,597 |
+| Bonds extracted | 2,498 |
+| Bond-to-bond comparisons kept | 5,128 |
+| Model calls | 7,832, with 0 errors |
+| Tokens processed | 11.6 million |
+| Response time per call | 0.36 s median, 0.57 s p95 |
+| Output speed (measured by Cerebras) | about 2,000 tokens/s median |
+| Total run time | 2 h 18 min, with our client capped at 85 requests and 90k tokens per minute |
+
+The raw numbers are in [`graph/METRICS_week1.json`](graph/METRICS_week1.json). This run only used Cerebras, so it is not a GPU benchmark.
+
+## Run it
+
+### 1. Get the code
 
 ```bash
-python3 bondsec.py --end 2026-06-28 --forms 424B5 --max-docs 12 --clean-only --save-raw
-python3 enrich.py                      # OpenFIGI: fill coupon/maturity + classify structured notes
-# window defaults to the 7 days ending --end (or today). Output: bonds.jsonl -> bonds_enriched.jsonl
+git clone https://github.com/zekey-huang/gemma-demo.git
+cd gemma-demo
 ```
 
-No pip install required (stdlib `urllib` only). `edgartools` is the optional
-upgrade for the 424B parser; see "next steps".
+You need [Node.js](https://nodejs.org/) 20.9+ and [pnpm](https://pnpm.io/installation) for the speed comparison, and Python 3.10+ for the graph explorer. The graph explorer has no Python packages to install.
 
-## Structured-note classification (added 2026-06-30) — `enrich.py`
+### 2. Add API keys (optional)
 
-The FWP firehose is **dominated by bank structured notes**, and they can't be filtered by issuer name
-alone: the banks **co-file structured notes under the parent** ("MORGAN STANLEY", "CITIGROUP INC",
-"JPMORGAN CHASE & CO"), and those same parents also issue real bonds. So separation must happen
-**after enrichment**, from authoritative signals:
-- `enrich.py` maps each extracted CUSIP -> OpenFIGI -> `name / ticker / marketSector / securityType` and
-  a `securityDescription` ("AAPL 3 11/13/27" — canonical ticker/coupon/maturity, incl. fraction coupons
-  like "11 1/4"). This **fills the coupon** the regex misses on structured notes / preliminary 424B5s.
-- `is_structured_note` = SPV-suffix issuer (`Finance LLC`, `Financial Company`, `Global Markets`) **or**
-  `securityType ~ MTN/structured` **or** a contingent coupon (0% or ≥9% — a payoff multiplier, not a
-  real coupon). Real financial-sector issuers (Ally Financial Inc) deliberately pass.
-- `bondsec.py --clean-only` skips obvious SPV issuers at discovery (cheap pre-filter); the enrichment
-  classifier is the authoritative one. June-2026 reality: the 424B5/FWP weekly flow is ~95% structured
-  notes; genuine clean corporates found include **Charles Schwab 4.603% 2029**, **JBIC 4.625% 2036**.
+Create a file named `.env.local` in the project root:
 
-## Verified EDGAR mechanics (live-confirmed 2026-06-28)
+```bash
+CEREBRAS_API_KEY=your_cerebras_key
+CEREBRAS_MODEL=gemma-4-31b
 
-| Surface | URL | Notes |
-|---|---|---|
-| Full-text search (firehose) | `https://efts.sec.gov/LATEST/search-index?forms=&startdt=&enddt=&q=&from=` | JSON. `forms`-only (empty `q`) works. 100 hits/page, page with `from` (≤9900, 10k cap). **2001+ only.** Intermittent 500 on cold queries → retry. |
-| Daily index (complete list) | `…/Archives/edgar/daily-index/{YYYY}/QTR{n}/master.{YYYYMMDD}.idx` | Pipe-delimited `CIK|Company|Form|Date|File`. The authoritative complete set; filter by form. |
-| Quarterly index (backfill) | `…/Archives/edgar/full-index/{YYYY}/QTR{n}/master.idx` | 1994-present. |
-| Submissions (per issuer) | `https://data.sec.gov/submissions/CIK{cik10}.json` | CIK-keyed filing history. Overflow pages in `filings.files[].name`. |
-| Document | `…/Archives/edgar/data/{cik}/{accession_nodashes}/{file}` | `cik` = filer CIK, **leading zeros stripped**; accession **dashes removed**. |
-| Accession manifest | `…/{accession_nodashes}/index.json` | Lists files; use to find the EX-4 indenture. (`type` field is an icon name, not exhibit type.) |
-| CUSIP enrichment | `POST https://api.openfigi.com/v3/mapping` body `[{"idType":"ID_CUSIP","idValue":"…"}]` | Free, 25 req/60s unauth. Returns issuer, marketSector, coupon+maturity in `securityDescription`. |
-
-## Load-bearing gotchas (each cost real debugging)
-
-1. **User-Agent is mandatory.** Every `*.sec.gov` host 403s a default/empty UA (the
-   agent's WebFetch is blocked everywhere). Send `User-Agent: Name email`. Rate cap **10 req/s**.
-2. **"All bonds" ≈ structured notes.** 424B2 is ~2,500/week, dominated by bank
-   structured/market-linked notes. Clean corporate bonds = **424B5 + FWP** (~50–60 deals/week).
-3. **Form type ≠ bond.** 424B5 is also used for **equity** shelf takedowns (ATMs, biotech
-   secondaries). Classify by content (`is_bond_like`), not form.
-4. **No single filing is complete — JOIN three:**
-   - **424B5** = structure / legal supplement (often *preliminary* → coupon & CUSIP blank).
-   - **FWP** = priced term sheet → final coupon, maturity, **CUSIP** (and ISIN).
-   - **8-K EX-4.x** = the **indenture** (the legal contract; the Lean target).
-   Key them together by issuer **CIK + offering date**.
-5. **CUSIP ⟂ EDGAR.** EDGAR is CIK-keyed; there is no CUSIP index. Recover CUSIP from the
-   **ISIN** in the FWP: US/CA `ISIN = CC + CUSIP(9) + check`, so `CUSIP = ISIN[2:11]`.
-6. **EFTS 500s intermittently** on cold/slow queries — retry with backoff.
-7. **FTS is 2001+.** Pre-2001 bonds need the submissions/Archives fallback.
-
-## Normalized record (bonds.jsonl) — one JSON object per bond/tranche
-
-```
-bond_id, cusips[], isins[], issuer_name, cik, form_type, filing_date, accession,
-primary_doc_url, terms{coupons[],maturities[],principal,is_bond_like},
-indenture{accession,exhibit_file,url}, raw_text_path, metadata{}, relationships[]
+# The GPU side of the comparison. Any OpenAI-compatible API works.
+GPU_API_KEY=your_together_key
+GPU_BASE_URL=https://api.together.xyz/v1
+GPU_MODEL=google/gemma-4-31B-it
+GPU_LABEL=Together AI
 ```
 
-`relationships[]` is filled later by the Gemma pairwise-attention pass. From this one
-file you load DuckDB, any graph DB (Kuzu/Neo4j/Memgraph), or emit embedding-training pairs —
-without re-scraping.
+Set `GPU_MODEL` for a fair test. If you leave it out, the speed comparison uses Gemma 3 27B on the GPU side.
 
-## Next steps
-- **[PRIORITY] 424B5↔FWP join.** Confirmed: 424B5 is *preliminary* (1/45 had a CUSIP in June-2026); the
-  CUSIP/coupon are in the FWP. Join 424B5 (structure, operating-company issuer) ⟷ FWP (pricing, CUSIP)
-  by **issuer CIK + offering date**, then run `enrich.py` to classify — that yields clean corporates
-  with full terms. (OpenFIGI backfill: **done**, `enrich.py`.)
-- Tighten indenture linkage to the **supplemental** indenture / officers' certificate for the exact series.
-- Swap the regex extractor for `edgartools`' 424B parser (or a Gemma extraction pass) for robustness.
-- Emit the indenture text as the Lean-formalization input.
+The Python search, agents, and pipeline read the Cerebras key from a second file:
+
+```bash
+grep '^CEREBRAS_' .env.local > .cerebras.env
+```
+
+Git ignores both files. Don't commit your keys.
+
+**Without keys:** the speed comparison replays a canned answer at preset speeds and labels it "simulated". Those are not real measurements. In the graph explorer you can still browse the graph, but search, agents, and the race need keys.
+
+### 3. Start the speed comparison
+
+```bash
+pnpm install
+pnpm dev
+```
+
+Open http://localhost:3000, pick two bonds, and run the comparison.
+
+To turn on the Lean checks, install Lean 4 with [elan](https://github.com/leanprover/elan). The app looks for it at `~/.elan/bin/lean`; set `LEAN_BIN` in `.env.local` if yours is somewhere else. Without Lean, the app still runs but the claims show as unverified.
+
+### 4. Start the graph explorer
+
+In a second terminal:
+
+```bash
+python3 ui/server.py
+```
+
+Open http://localhost:8765. Try searching for "Schwab bonds", or type `/parallel agents` to research the bonds you have in focus. The top effort level, `nuclear`, also sends Gemma a screenshot of the filing, which currently needs Google Chrome on macOS.
+
+## How it works
+
+```
+SEC EDGAR filings
+      │  bondsec.py         find and download bond filings
+      ▼
+Gemma 4 on Cerebras
+      │  agents/run.py      extract terms, compare similar bonds, drop unsupported differences
+      ▼
+Lean 4
+      │  agents/lean_gen.py  check the extracted facts and comparisons
+      ▼
+Bond graph
+         ui/                explore, search, and research
+```
+
+Lean checks that the arithmetic and comparisons follow from the extracted numbers. It does not check that Gemma read those numbers correctly from the filing, and it does not check the written analysis.
+
+## About the data
+
+- **Graph explorer:** real, public filings from SEC EDGAR. About 91% are bank structured notes rather than plain corporate bonds ([full breakdown](docs/FILING_ANALYSIS.md)).
+- **Speed comparison:** 17 sample bonds in [`data/bonds.json`](data/bonds.json). The issuers are real, but the prices, yields, and ratings are **made up for the demo**. The "Gemma reads the filing" step at the top of the page is also pre-recorded.
+
+Nothing here is investment advice.
+
+## Rebuild the data (optional)
+
+The data is already in the repo, so you only need this to process new filings. The SEC requires a contact on every request, so first change `UA` at the top of `bondsec.py` to your own name and email.
+
+```bash
+# Process a small batch of recent filings (needs a Cerebras key)
+python3 agents/run.py --days 7 --max-docs 20 --prefix test
+
+# Check the results with Lean (needs `lean` on your PATH)
+python3 agents/lean_gen.py --prefix test
+```
+
+Results go to `graph/nodes_test.jsonl` and `graph/edges_test.jsonl`. To see them in the explorer, set `PREFIX = "test"` in `ui/build_data.py`, run `python3 ui/build_data.py`, and restart the server. This replaces the explorer's current data in `ui/data/`.
+
+## Project layout
+
+| Path | Contents |
+|---|---|
+| `app/`, `components/`, `lib/` | Speed comparison app |
+| `ui/` | Graph explorer and its server |
+| `agents/` | Gemma pipeline, Cerebras client, and Lean generation |
+| `bondsec.py`, `enrich.py`, `tenk.py` | Scrapers for bond filings, CUSIP details, and 10-K/10-Q reports |
+| `graph/` | Extracted bonds, comparisons, Lean output, and run metrics |
+| `data/` | Sample bonds and the 10-K/10-Q list |
+| `demo/`, `viz/` | Earlier standalone HTML demos |
+| `kernels/` | Separate ARM kernel experiment, not used by the apps |
+
+## More docs
+
+- [Scraper reference](docs/SCRAPER.md): how EDGAR works, record format, and known issues
+- [Agent design](agents/README.md): how the Gemma agents are split up
+- [Filing analysis](docs/FILING_ANALYSIS.md): what the week of filings contains
+- [Gemma multimodal](docs/MULTIMODAL.md): how to make the filing-reading step live
+- [10-K/10-Q design](docs/AIQ_10K_INTEGRATION.md): a plan for adding issuer financials
