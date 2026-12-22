@@ -13,6 +13,35 @@ There are two apps. Both run locally, and you can open both without API keys.
 | **Speed comparison** (Next.js, port 3000) | Pick two bonds and watch Cerebras and a GPU provider write the same analysis side by side, with live time to first token and tokens per second. Lean then checks the yield, spread, coupon, maturity, and duration comparisons. |
 | **Bond graph explorer** (Python, port 8765) | Browse 2,503 bond filings as a graph. Search in plain English, send parallel agents to research a group of bonds, or race Cerebras against a GPU on real filings. |
 
+## How the speed comparison works
+
+We compare **inference providers**, not models. The same kind of Gemma model runs on Cerebras and on a regular GPU cloud host, so we can see how much the provider changes the speed.
+
+| | Cerebras side | GPU side |
+|---|---|---|
+| Provider | Cerebras | Together AI by default, or any OpenAI-compatible API |
+| Model | Gemma 4 31B | Gemma 4 31B when `GPU_MODEL` is set as shown [below](#2-add-api-keys-optional) |
+
+When you run a comparison:
+
+1. The app builds one prompt from the two bonds you picked: "which is the better buy?" plus their figures.
+2. It sends that prompt to both providers at the same time, with the same temperature and token limit.
+3. Both answers stream back side by side while the server times them.
+4. In the speed comparison app, Lean checks the numeric differences between the two bonds once the Cerebras answer finishes.
+
+We measure three things:
+
+- **Time to first token:** how long you wait before the answer starts.
+- **Tokens per second:** tokens received divided by total time, including the wait for the first token.
+- **Latency:** how long the full answer takes.
+
+Some limits to keep in mind:
+
+- Token counts are estimated at about 4 characters per token, so treat tokens per second as approximate.
+- Times include the network trip to each provider, not just the hardware.
+- Each run is a single request per provider. Run it several times before drawing conclusions.
+- The speed comparison app sends a small warm-up request to both providers when the page loads. The graph explorer's race does not.
+
 ## Results
 
 We ran one week of SEC bond filings (June 23–29, 2026) through Gemma 4 31B on Cerebras:
